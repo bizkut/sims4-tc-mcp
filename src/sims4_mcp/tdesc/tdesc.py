@@ -50,17 +50,21 @@ class TdescClass:
     class_name: str
     super_class: str | None
     fields: list[TdescField] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)  # inherited fields this class drops
 
     def client_fields(self) -> list[TdescField]:
         return [f for f in self.fields if f.is_client()]
 
     def as_dict(self) -> dict:
-        return {
+        d = {
             "class": self.class_name,
             "super": self.super_class,
             "requires_simdata": bool(self.client_fields()),
             "fields": [f.as_dict() for f in self.fields],
         }
+        if self.removed:
+            d["removed"] = self.removed
+        return d
 
 
 # ---------------------------------------------------------------------------
@@ -145,10 +149,13 @@ def _parse_tuning_root(root: etree._Element) -> list[TdescClass]:
             if not isinstance(child.tag, str):
                 continue
             local = _localname(child)
-            if not local.startswith("Tunable"):
-                continue
             fname = child.get("name")
             if not fname:
+                continue
+            if local == "Deleted":
+                tcls.removed.append(fname)
+                continue
+            if not local.startswith("Tunable") and local != "TdescFragTag":
                 continue
             ftype = _tuning_root_field_type(local, child)
             export = _normalize_export_mode(
@@ -311,15 +318,47 @@ def build_index(force: bool = False) -> int:
         conn.close()
 
 
+def _load_class(conn: sqlite3.Connection, class_name: str) -> dict | None:
+    row = conn.execute(
+        "SELECT json FROM tdesc WHERE class = ? COLLATE NOCASE",
+        (class_name,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _merge_inherited(conn: sqlite3.Connection, schema: dict) -> dict:
+    """Add the fields a class inherits; a TDESC lists only its own.
+
+    ``super`` holds the parent names in Python MRO order (or just the direct
+    parent), so the most distant ancestor is applied first.
+    """
+    lineage, seen = [schema], {schema["class"]}
+    for cls in lineage:  # grows while iterating
+        for name in (cls.get("super") or "").split(","):
+            name = name.strip()
+            if name and name not in seen:
+                seen.add(name)
+                parent = _load_class(conn, name)
+                if parent:
+                    lineage.append(parent)
+    merged: dict[str, dict] = {}
+    for cls in reversed(lineage[1:]):
+        for name in cls.get("removed", ()):
+            merged.pop(name, None)
+        for f in cls["fields"]:
+            merged[f["name"]] = {**f, "inherited_from": cls["class"]}
+    own = {f["name"] for f in schema["fields"]} | set(schema.get("removed", ()))
+    fields = schema["fields"] + [f for n, f in merged.items() if n not in own]
+    return {**schema, "fields": fields, "requires_simdata": any(
+        f["export"] in ("client_binary", "all") for f in fields)}
+
+
 def query_class(class_name: str) -> dict | None:
-    """Return the schema dict for a tuning class (case-insensitive)."""
+    """Return the schema for a tuning class (case-insensitive), inherited fields included."""
     conn = _connect()
     try:
-        row = conn.execute(
-            "SELECT json FROM tdesc WHERE class = ? COLLATE NOCASE",
-            (class_name,)).fetchone()
-        if row:
-            return json.loads(row[0])
+        schema = _load_class(conn, class_name)
+        if schema:
+            return _merge_inherited(conn, schema)
     finally:
         conn.close()
     # last resort: bundled

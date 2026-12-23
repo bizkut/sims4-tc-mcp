@@ -112,3 +112,38 @@ def test_build_index_and_skeleton_with_tuning_root(tmp_path, monkeypatch):
     assert 'n="visible"' in skeleton   # export_mode == "all"
     assert 'n="duration"' in skeleton  # export_mode == "server_xml"
     assert 'n="buff_name"' not in skeleton  # client_binary only
+
+
+def _instance(cls: str, parents: str, body: str) -> str:
+    return (f'<Instance class="{cls}" instance_type="x" parents="{parents}">'
+            f"{body}</Instance>")
+
+
+def test_query_class_resolves_inherited_fields(tmp_path, monkeypatch):
+    """TDESCs list only a class's own fields; parents are named in MRO order."""
+    (tmp_path / "Base.tdesc").write_text(_instance("Base", "", (
+        '<Tunable name="shown" type="int" export_modes="client_binary"/>'
+        '<Tunable name="limit" type="int" default="1"/>'
+        '<Tunable name="gone" type="bool"/>')), encoding="utf-8")
+    (tmp_path / "Middle.tdesc").write_text(_instance("Middle", "Base", (
+        '<Tunable name="limit" type="float" default="2"/>'
+        '<TdescFragTag name="tests" class="TunableTestSet"/>'
+        '<Deleted name="gone"/>')), encoding="utf-8")
+    (tmp_path / "Leaf.tdesc").write_text(_instance("Leaf", "Middle, Base", (
+        '<Tunable name="own" type="str"/>'
+        '<Deleted name="tests"/>')), encoding="utf-8")
+    monkeypatch.setenv("SIMS4_TDESC_DIR", str(tmp_path))
+    tdesc.build_index(force=True)
+
+    middle = {f["name"]: f for f in tdesc.query_class("Middle")["fields"]}
+    assert set(middle) == {"limit", "tests", "shown"}
+    assert middle["limit"]["type"] == "float"  # own definition wins
+    assert "inherited_from" not in middle["limit"]
+    assert middle["tests"]["type"] == "TunableTestSet"
+
+    leaf = tdesc.query_class("Leaf")
+    fields = {f["name"]: f for f in leaf["fields"]}
+    assert set(fields) == {"own", "limit", "shown"}
+    assert fields["limit"]["inherited_from"] == "Middle"
+    assert fields["shown"]["inherited_from"] == "Base"
+    assert leaf["requires_simdata"] is True  # only through Base
