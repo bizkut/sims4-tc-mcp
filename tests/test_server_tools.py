@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import struct
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -95,21 +97,103 @@ def test_extract_stbl(tmp_path):
     assert out["decoded"]["strings"][f"0x{make_key('m:x'):08X}"] == "Hello"
 
 
-def test_build_package_tool(tmp_path):
-    project = tmp_path / "project"
-    (project / "tuning").mkdir(parents=True)
-    (project / "tuning" / "trait.xml").write_bytes(make_trait_xml())
-    (project / "strings.stbl.json").write_text(json.dumps({
-        "base_name": "tcmod",
-        "locales": {"en_us": {"tcmod:trait.name": "Test Trait"}}}))
-    out = tmp_path / "out.package"
-    result = server.build_package(str(out), str(project))
-    assert result["entry_count"] >= 2
-    assert result["simdata_tables"]
-    assert out.exists()
+BUFF_XML = ('<I c="Buff" i="buff" m="buffs.buff" n="tc:buff_Test" s="{s}">'
+            '<T n="visible">True</T></I>')
+
+
+def _project(tmp_path, **files):
+    root = tmp_path / "project"
+    root.mkdir()
+    for name, data in files.items():
+        path = root / name.replace("__", ".")
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+    return str(root)
+
+
+def test_build_package_writes_what_the_game_reads(tmp_path):
+    from sims4_mcp.dbpf.retail import parse_retail_stbl_v5, read_retail_package
+    buff = BUFF_XML.format(s=11529215046068469761)
+    module = '<M n="tc.tuning" s="42"><C n="X"/></M>'
+    project = _project(
+        tmp_path, buff__xml=buff, module__xml=module,
+        relbit__xml='<I c="RelationshipBit" i="relbit" m="relationships.relationship_bit"'
+                    ' n="tc:relbit" s="7"/>',
+        strings__stbl__json=json.dumps({"base_name": "tcmod", "locales": {
+            "en_us": {"tc:name": "Name", "tc:desc": "Desc"},
+            "de_de": {"tc:name": "Name-de"}}}),
+        icon__bin=b"DDS ...", icon__tgi="0x00B2D882-0x00000000-0x0000000000000009")
+    out = tmp_path / "out" / "mod.package"
+    result = server.build_package(str(out), project)
+    assert result["ok"] is True
+
+    # DBPF 2.1 header with 32-bit version numbers and index version 3
+    header = out.read_bytes()[:96]
+    assert struct.unpack_from("<4sII", header) == (b"DBPF", 2, 1)
+    assert struct.unpack_from("<I", header, 60)[0] == 3
+
+    res = {(r.type, r.group, r.instance): r.data for r in read_retail_package(out)}
+    assert res[(0x6017E896, 0, 11529215046068469761)] == buff.encode()
+    assert res[(0x03B33DDF, 0, 42)] == module.encode()
+    assert (0x0904DF10, 0, 7) in res  # relbit is not the FNV-32 of its name
+    assert res[(0x00B2D882, 0, 9)] == b"DDS ..."
+
+    texts = {inst >> 56: parse_retail_stbl_v5(data)
+             for (rtype, group, inst), data in res.items()
+             if rtype == TYPE_STBL and group == 0}
+    assert len(texts) == 18
+    assert sorted(texts[0x00].values()) == ["Desc", "Name"]
+    assert sorted(texts[0x08].values()) == ["Desc", "Name-de"]  # German; en_us fills gaps
+    assert sorted(texts[0x01].values()) == ["Desc", "Name"]     # Chinese
 
     inspected = server.inspect_package(str(out))
-    assert inspected["entry_count"] == result["entry_count"]
+    assert inspected["entry_count"] == len(res) == result["entry_count"]
+    assert {"Buff", "RelationshipBit"} <= {
+        e.get("tuning_class") for e in inspected["entries"]}
+
+
+@pytest.mark.parametrize("files, message", [
+    ({"a__xml": make_trait_xml()}, "root element is <Trait>"),
+    ({"a__xml": BUFF_XML.format(s="tc_name")}, "decimal 64-bit instance ID"),
+    ({"a__xml": BUFF_XML.format(s=1).replace('i="buff"', 'i="bufff"')}, "bufff"),
+    ({"a__xml": BUFF_XML.format(s=1).replace('m="buffs.buff"', "")}, "no m attribute"),
+    ({"a__xml": "<I"}, "a.xml"),
+    ({"a__xml": BUFF_XML.format(s=1), "b__xml": BUFF_XML.format(s=1)}, "already used by a.xml"),
+    ({"a__bin": b"x"}, "missing sidecar a.tgi"),
+    ({"a__bin": b"\x01\x01\x00\x00", "a__tgi": "0x545AC67A-0x0-0x1"}, "no DATA header"),
+    ({"a__stbl__json": '{"locales": {"es_mx": {"k": "v"}}}'}, "es_mx"),
+    ({}, "no buildable resources"),
+])
+def test_build_package_rejects_unloadable_projects(tmp_path, files, message):
+    out = tmp_path / "out.package"
+    good = {} if not files else {"ok__xml": BUFF_XML.format(s=99)}
+    result = server.build_package(str(out), _project(tmp_path, **good, **files))
+    assert result["ok"] is False
+    assert message in result["error"]
+    assert not out.exists()
+
+
+def test_build_package_simdata_warning(tmp_path):
+    """Buff has client fields in the bundled schema."""
+    project = _project(tmp_path, b__xml=BUFF_XML.format(s=5))
+    out = str(tmp_path / "o.package")
+    assert "SimData" in server.build_package(out, project)["warnings"][0]
+    (Path(project) / "s.bin").write_bytes(b"DATA" + bytes(60))
+    (Path(project) / "s.tgi").write_text("0x545AC67A-0x0017E8F6-0x5")
+    assert server.build_package(out, project)["warnings"] == []
+    raw = tmp_path / "copy.bin"
+    ext = server.extract_package_resource(
+        out, "0x545AC67A-0x0017E8F6-0x5", str(raw))
+    assert ext["found"] and raw.read_bytes()[:4] == b"DATA"
+
+
+def test_inspect_retail_stbl_with_256_strings(tmp_path):
+    """A count of 256 makes the game's STBL header look like the old layout."""
+    project = _project(tmp_path, a__stbl__json=json.dumps(
+        {"strings": {f"k{i}": f"text {i}" for i in range(256)}}))
+    out = tmp_path / "o.package"
+    server.build_package(str(out), project)
+    entry = server.inspect_package(str(out), limit=1)["entries"][0]
+    assert entry["stbl_strings"] == 256
 
 
 def test_create_stbl_dictionary_tool(tmp_path):
@@ -149,13 +233,13 @@ def test_search_and_read_tuning_tools(tmp_path, monkeypatch):
 
 
 def test_compile_tuning_with_simdata_tool(tmp_path):
-    xml = make_trait_xml().decode()
+    xml = BUFF_XML.format(s=5)
     result = server.compile_tuning_with_simdata(xml, str(tmp_path))
-    assert result["simdata_tables"]
-    kinds = {f["kind"] for f in result["files"]}
-    assert kinds == {"tuning", "simdata"}
-    for f in result["files"]:
-        assert Path(f["path"]).exists()
+    assert result["tuning"]["tgi"] == "0x6017E896-0x00000000-0x0000000000000005"
+    assert result["needs_simdata"] is True
+    assert Path(result["path"]).read_text() == xml
+    bad = server.compile_tuning_with_simdata("<Buff/>", str(tmp_path))
+    assert bad["ok"] is False and "<Buff>" in bad["error"]
 
 
 def test_generate_runtime_tuning_hook_tool():
@@ -172,6 +256,14 @@ def test_validate_and_build_ts4script_tool(tmp_path):
     out = tmp_path / "mod.ts4script"
     result = server.validate_and_build_ts4script(str(src), str(out))
     assert result["compatible"] and out.exists()
+    with zipfile.ZipFile(out) as zf:  # module_name found automatically
+        assert b"mod" in zf.read("mod_loader.pyc")
+
+    wrong = tmp_path / "wrong.ts4script"
+    result = server.validate_and_build_ts4script(str(src), str(wrong), module_name="my_mod")
+    assert result["compatible"] is False
+    assert "'my_mod'" in result["errors"][0] and "found: mod" in result["errors"][0]
+    assert not wrong.exists()
 
 
 def test_unconfigured_indexes_are_graceful(monkeypatch):
@@ -201,7 +293,6 @@ def test_config_resource():
 
 def test_server_retail_stbl_filters_and_single_flight_jobs(tmp_path):
     import threading
-    import zipfile
     from sims4_mcp.dbpf.retail import (
         COMPRESSION_DELETED,
         RetailIndexEntry,
@@ -229,9 +320,7 @@ def test_server_retail_stbl_filters_and_single_flight_jobs(tmp_path):
     # 2. inspect_package leading-zero hex type filter
     proj = tmp_path / "proj"
     (proj / "tuning").mkdir(parents=True)
-    (proj / "tuning" / "b.xml").write_text(
-        '<Buff xmlns="http://www.maxis.com/schema/xmlTuning" n="b_ok" s="b_ok"/>'
-    )
+    (proj / "tuning" / "b.xml").write_text(BUFF_XML.format(s=1))
     out_pkg = tmp_path / "out.package"
     server.build_package(str(out_pkg), str(proj))
     insp = server.inspect_package(str(out_pkg), resource_type="0x6017e896")

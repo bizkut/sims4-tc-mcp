@@ -17,6 +17,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..crypto.fnv import fnv32
 from ..models import TGI
 
 MAGIC_DBPF = b"DBPF"
@@ -33,6 +34,16 @@ _STBL_MAGIC = b"STBL"
 _STBL_VERSION = 5
 _STBL_HEADER = struct.Struct("<4sHBQ2sI")
 _STBL_ENTRY = struct.Struct("<IBH")
+
+
+#: Locale -> instance high byte, as used by the game's ``Strings_*.package`` files.
+RETAIL_LOCALES: dict[str, int] = {
+    "en_us": 0x00, "zh_cn": 0x01, "zh_tw": 0x02, "cs_cz": 0x03, "da_dk": 0x04,
+    "nl_nl": 0x05, "fi_fi": 0x06, "fr_fr": 0x07, "de_de": 0x08, "it_it": 0x0B,
+    "ja_jp": 0x0C, "ko_kr": 0x0D, "no_no": 0x0E, "pl_pl": 0x0F, "pt_br": 0x11,
+    "ru_ru": 0x12, "es_es": 0x13, "sv_se": 0x15,
+}
+RETAIL_STBL_GROUP = 0x00000000
 
 
 class RetailPackageError(Exception):
@@ -335,3 +346,28 @@ def build_retail_stbl_v5(entries: dict[int, str]) -> bytes:
         total_str_len += len(encoded) + 1
     header = _STBL_HEADER.pack(_STBL_MAGIC, _STBL_VERSION, 0, len(entries), b"\x00\x00", total_str_len)
     return header + bytes(body)
+
+
+def is_retail_package(path: str | Path) -> bool:
+    """Whether the file header is the DBPF 2.1 header the game reads."""
+    with Path(path).open("rb") as fh:
+        return fh.read(12) == MAGIC_DBPF + struct.pack("<II", 2, 1)
+
+
+def build_locale_stbls(base_name: str, strings: dict[str, dict[str, str]]) -> list[tuple[int, bytes]]:
+    """Build one STBL per game locale as ``[(instance, payload), ...]``.
+
+    ``strings`` maps locale -> {reference: text}; text missing from a locale
+    falls back to ``en_us``.  Keys are the high-bit FNV-32 of the reference.
+    """
+    unknown = sorted(set(strings) - set(RETAIL_LOCALES))
+    if unknown:
+        raise ValueError(f"the game has no locale {', '.join(unknown)}; choose from {sorted(RETAIL_LOCALES)}")
+    base = fnv32(base_name, high_bit=False)
+    out = []
+    for locale, code in RETAIL_LOCALES.items():
+        texts = {**strings.get("en_us", {}), **strings.get(locale, {})}
+        if texts:
+            payload = build_retail_stbl_v5({fnv32(ref, high_bit=True): text for ref, text in texts.items()})
+            out.append(((code << 56) | base, payload))
+    return out

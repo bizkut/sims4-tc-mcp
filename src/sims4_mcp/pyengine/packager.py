@@ -9,8 +9,9 @@ game's ``Mods`` folder.  The packager:
    ``maximum_script_version`` (57 == current game),
 4. zips everything with deterministic timestamps.
 
-The game compiles the shipped ``.py`` source at load time, so no pyc
-generation is needed (and none is possible from a newer host).
+The game only auto-imports ``.pyc`` files from a ``.ts4script``.  A small
+``<module>_loader.pyc`` stub therefore imports the mod's entry module, whose
+``.py`` source the game then compiles itself.
 """
 
 from __future__ import annotations
@@ -82,6 +83,34 @@ def validate_sources(source_dir: str) -> list[FileCheck]:
     return checks
 
 
+def resolve_entry_module(source_dir: str, module_name: str | None) -> str:
+    """The top-level module the loader imports; ValueError when it cannot be one."""
+    names = set()
+    root = Path(source_dir)
+    for p in collect_sources(source_dir):
+        parts = p.relative_to(root).parts
+        if len(parts) == 1 and p.stem != "mod_version":
+            names.add(p.stem)
+        elif len(parts) == 2 and parts[1] == "__init__.py":
+            names.add(parts[0])
+    found = ", ".join(sorted(names)) or "none"
+    if module_name is None:
+        if len(names) != 1:
+            raise ValueError(
+                "module_name is required unless source_dir has exactly one "
+                f"top-level module; found: {found}. A package folder needs "
+                "an __init__.py")
+        module_name = names.pop()
+    elif module_name not in names:
+        raise ValueError(
+            f"module_name {module_name!r} is not a top-level module in "
+            f"{source_dir}, so the game could not load this mod; found: "
+            f"{found}. A package folder needs an __init__.py")
+    if not (module_name.isascii() and module_name.isidentifier()):
+        raise ValueError(f"{module_name!r} is not a valid Python module name")
+    return module_name
+
+
 def _mod_version_source(module_name: str) -> str:
     return (
         "# -*- coding: utf-8 -*-\n"
@@ -94,14 +123,15 @@ def _mod_version_source(module_name: str) -> str:
 
 
 def build_ts4script(source_dir: str, output_path: str,
-                    module_name: str = "mod",
+                    module_name: str | None = None,
                     strict: bool = True,
                     emit_py37_loader: bool = False) -> PackageResult:
     """Validate and bundle a ``.ts4script`` archive.
 
     ``strict=True`` (default) refuses to write the archive when any file
     fails the 3.7 gatekeeper.  With ``strict=False`` the archive is still
-    written and the incompatibilities are reported.
+    written and the incompatibilities are reported.  Nothing is written when
+    ``module_name`` does not name a top-level module of the source dir.
     """
     root = Path(source_dir)
     checks = validate_sources(source_dir)
@@ -114,6 +144,13 @@ def build_ts4script(source_dir: str, output_path: str,
         return PackageResult(output_path=output_path, file_count=0,
                              bytes_written=0, compatible=False,
                              files=checks, errors=errors)
+
+    try:
+        module_name = resolve_entry_module(source_dir, module_name)
+    except ValueError as e:
+        return PackageResult(output_path=output_path, file_count=0,
+                             bytes_written=0, compatible=False,
+                             files=checks, errors=errors + [str(e)])
 
     buf = io.BytesIO()
     written = 0

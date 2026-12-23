@@ -40,7 +40,7 @@ def build_all(
     if not script_res.compatible:
         return {
             "ok": False,
-            "error": "Python 3.7 gatekeeper rejected bridge_mod source",
+            "error": "bridge_mod could not be packaged: " + "; ".join(script_res.errors),
             "script": script_res.as_dict(),
         }
 

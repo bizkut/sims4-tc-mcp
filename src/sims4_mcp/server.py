@@ -21,6 +21,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import subprocess
 import threading
 import time
@@ -36,10 +37,11 @@ from .bridge_builder import build_all as _build_st_artifacts
 from .catalog.patcher import batch_create_catalog_overrides as _batch_overrides
 from .catalog.patcher import inspect_catalog_resource
 from .crypto.fnv import format_hash
-from .dbpf.package import PackageError, parse_package, read_package
+from .dbpf.package import PackageEntry, PackageError, parse_package, read_package
 from .dbpf.retail import (
     COMPRESSION_DELETED as _COMPRESSION_DELETED,
     decompress_payload as _retail_decompress,
+    is_retail_package,
     parse_retail_stbl_v5 as _parse_retail_stbl,
     read_retail_index as _read_retail_index,
 )
@@ -47,8 +49,7 @@ from .live_bridge.bridge import bridge_command as _bridge_command
 from .live_bridge.diagnostics import analyze_last_exception as _analyze
 from .live_bridge.session_client import get_bridge_client
 from .models import TGI, TYPE_CASP, TYPE_COBJ, TYPE_OBJD, TYPE_SIMDATA, TYPE_STBL
-from .project import compile_tuning as _compile_tuning
-from .project import build_project, write_project_package
+from .project import parse_tuning_info, simdata_warning, write_project_package
 from .pyengine import astindex, injector, packager
 from .pyengine.gatekeeper import check_source
 from .roleplay.cards import build_cas_blueprint, find_character_card
@@ -81,6 +82,15 @@ def _dumps(value) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False, default=str)
 
 
+def _is_retail_stbl(data: bytes) -> bool:
+    """Tell the game's STBL v5 from this project's older layout.
+
+    Both start alike; bytes 10-11 hold the old layout's non-zero language id,
+    and the (zero) high bytes of the string count in the game's.
+    """
+    return data[10:12] == b"\x00\x00"
+
+
 def _entry_summary(entry, decode: bool = True) -> dict:
     tgi = entry.tgi
     info: dict = {
@@ -95,22 +105,22 @@ def _entry_summary(entry, decode: bool = True) -> dict:
         return info
     try:
         if tgi.type == TYPE_STBL:
-            try:
+            if not _is_retail_stbl(entry.data):
                 stbl = parse_stbl(entry.data)
                 info["stbl_language"] = stbl.language
                 info["stbl_strings"] = len(stbl.entries)
                 sample = stbl.entries[0].text if stbl.entries else ""
                 info["stbl_sample"] = sample[:80]
-            except Exception:  # noqa: BLE001 - fall back to retail STBL v5
+            else:
                 stbl_v5 = _parse_retail_stbl(entry.data)
                 info["stbl_version"] = 5
                 info["stbl_strings"] = len(stbl_v5)
                 sample = next(iter(stbl_v5.values()), "")
                 info["stbl_sample"] = sample[:80]
-        elif tgi.is_tuning:
+        elif tgi.is_tuning or entry.data.lstrip().startswith(b"<"):
             from lxml import etree
             root = etree.fromstring(entry.data)
-            info["tuning_class"] = etree.QName(root).localname
+            info["tuning_class"] = root.get("c") or etree.QName(root).localname
             info["tuning_name"] = root.get("n")
             info["string_key"] = root.get("s")
         elif tgi.type in (TYPE_CASP, TYPE_COBJ, TYPE_OBJD):
@@ -123,15 +133,14 @@ def _entry_summary(entry, decode: bool = True) -> dict:
 def _decode_resource(tgi: TGI, data: bytes) -> dict:
     """Return a JSON-safe, human-readable payload for one resource."""
     if tgi.type == TYPE_STBL:
-        try:
+        if not _is_retail_stbl(data):
             stbl = parse_stbl(data)
             return {"format": "STBL", "language": stbl.language,
                     "strings": stbl.as_dict()}
-        except Exception:  # noqa: BLE001 - fall back to retail STBL v5
-            stbl_v5 = _parse_retail_stbl(data)
-            return {"format": "STBL", "version": 5,
-                    "strings": {f"0x{k:08X}": v for k, v in stbl_v5.items()}}
-    if tgi.type == TYPE_SIMDATA:
+        stbl_v5 = _parse_retail_stbl(data)
+        return {"format": "STBL", "version": 5,
+                "strings": {f"0x{k:08X}": v for k, v in stbl_v5.items()}}
+    if tgi.type == TYPE_SIMDATA and not data.startswith(b"DATA"):
         sim = parse_simdata(data)
         return {"format": "SimData",
                 "tables": [t.as_dict() for t in sim.tables]}
@@ -188,22 +197,39 @@ def inspect_package(package_path: str,
                     resource_type: Optional[str] = None,
                     limit: int = 200) -> dict:
     """List TGI entries in a .package with optional type filter & limit."""
-    pkg = read_package(package_path)
-    entries = []
     rt_filter = resource_type.strip().lower() if resource_type else None
-    matched = 0
-    for e in pkg.entries:
-        if rt_filter:
-            tname = e.tgi.type_name.lower()
-            thex = f"0x{e.tgi.type:08x}"
-            norm_rt = rt_filter.removeprefix("0x").zfill(8)
-            if rt_filter not in tname and rt_filter != thex and norm_rt != thex[2:]:
-                continue
-        matched += 1
-        if limit <= 0 or len(entries) < limit:
-            entries.append(_entry_summary(e))
-    return {"package": package_path, "index_version": pkg.index_version,
-            "entry_count": len(pkg.entries), "matched_count": matched,
+
+    def _wanted(tgi: TGI) -> bool:
+        if not rt_filter:
+            return True
+        thex = f"{tgi.type:08x}"
+        return (rt_filter in tgi.type_name.lower()
+                or rt_filter.removeprefix("0x").zfill(8) == thex)
+
+    if is_retail_package(package_path):
+        index_version = 3
+        index = [e for e in _read_retail_index(package_path)
+                 if e.compression != _COMPRESSION_DELETED]
+        total = len(index)
+        wanted = [e for e in index if _wanted(e.tgi)]
+        shown = wanted if limit <= 0 else wanted[:limit]
+        entries = []
+        with open(package_path, "rb") as fh:
+            for e in shown:
+                fh.seek(e.position)
+                data = _retail_decompress(fh.read(e.size), e.compression,
+                                          e.size_decompressed)
+                entries.append(_entry_summary(PackageEntry(
+                    tgi=e.tgi, data=data, compressed_size=e.size,
+                    file_size=len(data))))
+    else:
+        pkg = read_package(package_path)
+        index_version, total = pkg.index_version, len(pkg.entries)
+        wanted = [e for e in pkg.entries if _wanted(e.tgi)]
+        entries = [_entry_summary(e)
+                   for e in (wanted if limit <= 0 else wanted[:limit])]
+    return {"package": package_path, "index_version": index_version,
+            "entry_count": total, "matched_count": len(wanted),
             "entries": entries}
 
 
@@ -268,16 +294,19 @@ def extract_package_resource(package_path: str, tgi: str,
 
 @mcp.tool()
 def build_package(output_package_path: str, project_dir: str) -> dict:
-    """Compile a project dir (XML + .stbl.json + .bin/.tgi) into a package.
+    """Compile a project dir (XML + .stbl.json + .bin/.tgi) into a .package the game loads.
 
-    Tuning XML gets companion SimData automatically when its class needs
-    client-binary data.
+    Tuning must be <I c= i= m= n= s=> or <M n= s=>, as in vanilla tuning.
+    SimData is not generated: supply it as .bin/.tgi when a warning asks for it.
+    Nothing is written when any file is invalid.
     """
-    report = write_project_package(project_dir, output_package_path)
-    result = report.as_dict()
-    result["output_package"] = output_package_path
-    result["size"] = Path(output_package_path).stat().st_size
-    return result
+    try:
+        report = write_project_package(project_dir, output_package_path)
+    except (ValueError, OSError) as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **report.as_dict(),
+            "output_package": output_package_path,
+            "size": Path(output_package_path).stat().st_size}
 
 
 # ---------------------------------------------------------------------------
@@ -359,28 +388,27 @@ def get_tuning_dependency_graph(
 @mcp.tool()
 def compile_tuning_with_simdata(xml_content: str,
                                 output_dir: str) -> dict:
-    """Validate tuning XML and compile matching 0x545AC67A SimData."""
-    report = _compile_tuning(xml_content.encode("utf-8"))
+    """Validate one tuning XML, write it, and report whether it needs SimData.
+
+    SimData itself is not generated; see build_package.
+    """
+    from lxml import etree
+    data = xml_content.encode("utf-8")
+    try:
+        info = parse_tuning_info(data)
+    except (etree.XMLSyntaxError, ValueError) as e:
+        return {"ok": False, "error": str(e)}
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    written = []
-    tuning_info = report.tuning[0]
-    xml_path = out / f"{tuning_info.name or format(tuning_info.instance, '016X')}.xml"
-    xml_path.write_text(xml_content, encoding="utf-8")
-    written.append({"kind": "tuning", "tgi": str(tuning_info.tgi),
-                    "path": str(xml_path)})
-    for entry in report.entries[1:]:
-        bin_path = out / f"{entry.tgi.instance:016X}_{entry.tgi.type:08X}.bin"
-        bin_path.write_bytes(entry.data)
-        sidecar = bin_path.with_suffix(".tgi")
-        sidecar.write_text(str(entry.tgi), encoding="utf-8")
-        written.append({"kind": "simdata", "tgi": str(entry.tgi),
-                        "path": str(bin_path)})
-    return {"tuning": {"class": tuning_info.class_name,
-                       "tgi": str(tuning_info.tgi),
-                       "instance": f"0x{tuning_info.instance:016X}"},
-            "simdata_tables": report.simdata_tables,
-            "files": written, "warnings": report.warnings}
+    file_name = re.sub(r'[\\/:*?"<>|]', "_", info.name)
+    xml_path = out / f"{file_name}.xml"
+    xml_path.write_bytes(data)
+    warning = simdata_warning(info)
+    return {"ok": True,
+            "tuning": {"class": info.class_name, "tgi": str(info.tgi),
+                       "instance": f"0x{info.instance:016X}"},
+            "path": str(xml_path), "needs_simdata": warning is not None,
+            "warnings": [warning] if warning else []}
 
 
 # ---------------------------------------------------------------------------
@@ -488,10 +516,14 @@ def generate_runtime_tuning_hook(hook_type: str,
 
 @mcp.tool()
 def validate_and_build_ts4script(source_dir: str, output_path: str,
-                                 module_name: str = "mod",
+                                 module_name: Optional[str] = None,
                                  strict: bool = True,
                                  emit_py37_loader: bool = True) -> dict:
-    """Run the Python 3.7 AST gatekeeper then bundle a .ts4script zip."""
+    """Run the Python 3.7 AST gatekeeper then bundle a .ts4script zip.
+
+    module_name is the top-level module or package the game should import.
+    It may be omitted when source_dir contains exactly one.
+    """
     result = packager.build_ts4script(source_dir, output_path,
                                       module_name=module_name,
                                       strict=strict,
@@ -1491,14 +1523,16 @@ def total_conversion_workflow(mod_name: str, creator: str = "creator") -> str:
     return (
         f"Build the Sims 4 total conversion '{mod_name}' by {creator}.\n\n"
         "1. query_tdesc_schema for every tuning class you plan to use; note "
-        "which need client SimData.\n"
+        "which export client fields (they need SimData).\n"
         "2. search_vanilla_tuning to find vanilla analogues; "
         "get_tuning_dependency_graph before removing anything.\n"
         "3. Write tuning XML under <project>/tuning/. Use "
-        "compile_tuning_with_simdata to validate each file.\n"
+        "compile_tuning_with_simdata to validate each file and see whether "
+        "it needs SimData.\n"
         "4. create_stbl_dictionary for UI strings; reference the returned "
         "0x keys in the XML.\n"
-        "5. Put binary resources under <project>/bin/ with .tgi sidecars.\n"
+        "5. Put binary resources, including SimData, under <project>/bin/ "
+        "with .tgi sidecars.\n"
         "6. build_package(<out.package>, <project>) and verify with "
         "inspect_package.\n"
         "7. For scripts: generate_runtime_tuning_hook, write modules into "

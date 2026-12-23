@@ -22,7 +22,7 @@ Built on the official [`mcp`](https://pypi.org/project/mcp/) Python SDK,
 | `dbpf/` | DBPF 2.1 `.package` reader/writer, index v3, constant-encoding flags, ZLIB fallback |
 | `stbl/` | STBL v5 codec + one-shot 18-locale dictionaries |
 | `tdesc/` | `.tdesc` schema parser, SQLite cache, XML skeletons |
-| `simdata/` | `0x545AC67A` v0x101 codec + curated XML→SimData compilers (Trait, Buff, Aspiration) |
+| `simdata/` | Reader for packages made by older versions of this project; not the game's SimData format |
 | `tuning/` | FTS5 vanilla tuning index + reverse-reference dependency graph |
 | `pyengine/` | Decompiled game Python index, Python **3.7.0** AST gatekeeper, pyc-3394 headers, injectors, `.ts4script` packager |
 | `catalog/` | CASP `0x034AEECB` / COBJ `0x319E4F1D` / OBJD `0xC0DB5AE7` flag patchers + batch overrides |
@@ -244,16 +244,16 @@ with your detected address and token filled in.
 | `hash_fnv(text, bits, high_bit)` | Hex / decimal / TGI representations |
 | `inspect_package(package_path)` | TGI list with types, sizes, names, decoded metadata |
 | `extract_package_resource(package_path, tgi, output_path?)` | Decodes XML, STBL, SimData, catalog resources |
-| `build_package(output, project_dir)` | Compiles tuning XML + STBL dicts + binaries (+ auto-SimData) |
+| `build_package(output, project_dir)` | Packs tuning XML, STBL dicts and binaries into a `.package` in the game's format; fails if any file is invalid |
 | `create_stbl_dictionary(strings, base_name, generate_all_locales)` | Writes all 18 locale STBLs, returns `0x` keys |
 | `query_tdesc_schema(class_name)` | Schema fields (own and inherited, marked `inherited_from`), export modes, starter XML |
 | `search_vanilla_tuning(query, class_filter, limit)` | FTS5 search |
 | `read_vanilla_tuning(instance_id)` | Full XML |
 | `get_tuning_dependency_graph(instance_id, direction, depth)` | Reverse-reference BFS |
-| `compile_tuning_with_simdata(xml_content, output_dir)` | Validates XML and emits companion SimData |
+| `compile_tuning_with_simdata(xml_content, output_dir)` | Validates tuning XML and reports whether it needs SimData (it does not generate any) |
 | `search_game_python_api(query)` | Classes, methods, signatures, docstrings |
 | `generate_runtime_tuning_hook(hook_type, config_json)` | Gatekeeper-checked injection/strip code |
-| `validate_and_build_ts4script(source_dir, output_path)` | 3.7 AST checks + deterministic zip |
+| `validate_and_build_ts4script(source_dir, output_path, module_name?)` | 3.7 AST checks + deterministic zip; `module_name` is needed only when there are several top-level modules |
 | `batch_create_catalog_overrides(resource_type, filter_query, …)` | CASP/COBJ/OBJD override package |
 | `analyze_last_exception(sims4_docs_dir?)` | Structured tracebacks cross-referenced with indexes |
 | `bridge_send_command(host, port, command, …)` | Live hot-reload / telemetry client |
@@ -271,15 +271,29 @@ project/
   bin/*.bin + *.tgi     # raw binary resources with TGI sidecars
 ```
 
+Tuning must use the same form as vanilla files. `i` sets the resource type and
+`s` is the decimal instance ID:
+
+```xml
+<I c="Buff" i="buff" m="buffs.buff" n="me:buff_Example" s="11529215046068469761">
+```
+
+SimData is not generated. When `build_package` warns that a file needs it, make
+the SimData in Sims 4 Studio, export it, and add it as a `.bin` with a `.tgi`
+sidecar.
+
 ```python
 build_package("/path/MyMod.package", "/path/project")
 ```
 
 ## Notes & limitations
 
-- **SimData format** is community RE'd and table-specific; the codec is
-  generic and round-trip safe, while XML auto-compilation supports the
-  registry in `simdata/compilers.py` (extend with `register()`).
+- **SimData** cannot be generated or decoded yet. `build_package` accepts
+  real SimData as a binary resource and rejects anything without a `DATA`
+  header.
+- **`batch_create_catalog_overrides`** still reads and writes this project's
+  older package layout, so it does not work on the game's own packages and its
+  output will not load in the game.
 - **`.pyc` files**: only 16-byte CPython 3.7 headers (magic 3394) can be
   produced on a newer host. `.ts4script` ships `.py` source, which the game
   compiles itself — that is the supported path.
@@ -299,7 +313,7 @@ uv run pytest -v tests/test_dbpf.py
 ```
 
 Coverage: FNV known answers, DBPF round-trips across flag combinations,
-STBL v5 + 18 locales, SimData codec + compilers, tuning FTS + graph,
+STBL v5 + 18 locales, legacy SimData codec, tuning FTS + graph,
 gatekeeper matrices, pyc headers, injector templates, packager,
 CASP/COBJ/OBJD patching, HTTP transport + bearer auth, setup detection, and
 every MCP tool (in-process client included).

@@ -95,7 +95,7 @@ def test_packager_builds_archive(tmp_path):
     (src / "sub" / "util.py").write_text("X = 1\n")
     out = tmp_path / "out.ts4script"
     result = packager.build_ts4script(str(src), str(out),
-                                      module_name="tcmod")
+                                      module_name="mod")
     assert result.compatible
     assert result.file_count == 3
     with zipfile.ZipFile(out) as zf:
@@ -103,7 +103,7 @@ def test_packager_builds_archive(tmp_path):
         assert names == {"mod.py", "sub/util.py", "mod_version.py"}
         version = zf.read("mod_version.py").decode()
         assert "minimum_script_version = 57" in version
-        assert "package_name = 'tcmod'" in version
+        assert "package_name = 'mod'" in version
 
 
 def test_packager_strict_blocks_incompatible(tmp_path):
@@ -192,9 +192,33 @@ def test_packager_build_parent_dir_and_existing_mod_version(tmp_path):
     (src / "mod_version.py").write_text("minimum_script_version = 57\n", encoding="utf-8")
     out = tmp_path / "pkg.ts4script"
 
-    res = packager.build_ts4script(str(src), str(out), module_name="custom")
+    res = packager.build_ts4script(str(src), str(out), module_name="mod")
     assert res.compatible
     with zipfile.ZipFile(out) as zf:
         names = zf.namelist()
         assert sorted(names) == ["mod.py", "mod_version.py"]
         assert names.count("mod_version.py") == 1
+
+
+def test_packager_entry_module_must_exist(tmp_path):
+    src = tmp_path / "src"
+    (src / "pkg").mkdir(parents=True)
+    (src / "pkg" / "part.py").write_text("X = 1\n")
+    out = tmp_path / "o.ts4script"
+
+    def build(name=None):
+        return packager.build_ts4script(str(src), str(out), module_name=name,
+                                        emit_py37_loader=True)
+
+    # a folder without __init__.py is not importable as the entry module
+    assert "found: none" in build().errors[0]
+    assert "__init__.py" in build("pkg").errors[0]
+    (src / "pkg" / "__init__.py").write_text("")
+    assert build().compatible and build("pkg").compatible
+    out.unlink()
+
+    # two candidates: the caller must choose
+    (src / "other.py").write_text("Y = 1\n")
+    assert "found: other, pkg" in build().errors[0]
+    assert not out.exists()
+    assert build("other").compatible
