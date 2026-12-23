@@ -43,10 +43,11 @@ cd sims4-tc-mcp
 uv sync
 ```
 
-Run the test suite (107 tests):
+Run the test suite. Pointing `SIMS4_MCP_CONFIG` at a missing file keeps your
+saved settings from affecting the results:
 
 ```bash
-uv run pytest
+SIMS4_MCP_CONFIG=/nonexistent uv run pytest
 ```
 
 ## One-click setup
@@ -79,6 +80,13 @@ It also picks up `~/sims4/extracted/tuning`, `~/sims4/extracted/tdesc` and
 `~/sims4/decompiled` when they exist. Anything missing can be overridden
 with `--user-dir/--mods-dir/--tuning-dir/--tdesc-dir/--scripts-dir`.
 
+On macOS the user folder is detected, but the game itself is not. Point
+`SIMS4_GAME_DIR` at the folder inside the app bundle that contains `Data/`:
+
+```bash
+export SIMS4_GAME_DIR="/Applications/The Sims 4.app/Contents"
+```
+
 ### Extract the vanilla corpora
 
 The tuning + TDESC indexes need game files dumped to disk. The companion
@@ -93,6 +101,28 @@ Its defaults are exactly the folders this setup auto-detects. The TUI has a
 one-key shortcut for it — **8 Extract tuning + TDESC** — and the same step is
 available non-interactively with `sims4-tc-mcp-setup --extract`. After it
 finishes, run `rebuild_indexes(tuning=true, tdesc=true)` from your MCP client.
+
+> **`ts4-extract` may be unavailable.** Its repository returned 404 in December
+> 2026. Without it, `sims4-tc-mcp-setup --extract`, `decompile_game_scripts` and
+> `rebuild_catalog_index(run_extractor=true)` cannot work. `--extract` also goes
+> on to start the HTTP server on `0.0.0.0` and prints the bearer token, even
+> when extraction fails.
+
+Data from any other tool works too, as long as it has this shape:
+
+| Setting | Expected content |
+|---|---|
+| `SIMS4_EXTRACTED_TUNING_DIR` | One `.xml` per tuning, in any folder layout |
+| `SIMS4_TDESC_DIR` | EA's `.tdesc` files |
+| `SIMS4_DECOMPILED_SCRIPTS_DIR` | `.py` files under `base/`, `core/`, `simulation/`, `generated/` |
+
+When extracting tuning, let a delta package's combined tuning replace the full
+build's copy instead of merging the two; merging brings back removed tunings.
+
+Create-a-Sim parts and in-game names come from a JSONL file passed to
+`rebuild_catalog_index(catalog_jsonl="...", force=true)`. Run it after
+`rebuild_indexes`: `rebuild_indexes(catalog_index=true, force=true)` clears the
+catalog and does not reload that file.
 
 Settings live in `~/.config/sims4-tc-mcp/config.json` (mode 0600) with the
 token in `~/.config/sims4-tc-mcp/token`. Environment variables still take
@@ -134,6 +164,7 @@ need an index report `unconfigured` with a hint instead of failing.
 |---|---|
 | `SIMS4_USER_DIR` | `…/Documents/Electronic Arts/The Sims 4` (default guess used if unset) |
 | `SIMS4_MODS_DIR` | Mods folder — default `source_dir` for catalog overrides |
+| `SIMS4_GAME_DIR` | Game install folder that contains `Data/` (auto-detected for Steam, Wine and Windows) |
 | `SIMS4_EXTRACTED_TUNING_DIR` | Extracted Maxis XML tuning (Sims 4 Studio / Lot51) for FTS + graph |
 | `SIMS4_TDESC_DIR` | Extracted `.tdesc` schema files |
 | `SIMS4_DECOMPILED_SCRIPTS_DIR` | Decompiled game Python (`base`, `core`, `simulation`, `protocolbuffers`) |
@@ -215,7 +246,7 @@ with your detected address and token filled in.
 | `extract_package_resource(package_path, tgi, output_path?)` | Decodes XML, STBL, SimData, catalog resources |
 | `build_package(output, project_dir)` | Compiles tuning XML + STBL dicts + binaries (+ auto-SimData) |
 | `create_stbl_dictionary(strings, base_name, generate_all_locales)` | Writes all 18 locale STBLs, returns `0x` keys |
-| `query_tdesc_schema(class_name)` | Schema fields, export modes, starter XML |
+| `query_tdesc_schema(class_name)` | Schema fields (own and inherited, marked `inherited_from`), export modes, starter XML |
 | `search_vanilla_tuning(query, class_filter, limit)` | FTS5 search |
 | `read_vanilla_tuning(instance_id)` | Full XML |
 | `get_tuning_dependency_graph(instance_id, direction, depth)` | Reverse-reference BFS |
@@ -263,7 +294,7 @@ build_package("/path/MyMod.package", "/path/project")
 
 ```bash
 uv sync
-uv run pytest -q              # 107 tests
+SIMS4_MCP_CONFIG=/nonexistent uv run pytest -q
 uv run pytest -v tests/test_dbpf.py
 ```
 
